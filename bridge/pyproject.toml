@@ -1,0 +1,17 @@
+[project]
+name = "solidcraft-xr-bridge"
+version = "0.1.0"
+description = "Wireless companion bridge serving SolidCraft .sc designs as live hot-reloading GLB models to Android XR"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "watchfiles>=1.0.0",
+]
+
+[project.scripts]
+solidcraft-xr-bridge = "solidcraft_xr_bridge.main:cli"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
