@@ -28,6 +28,14 @@ data class BboxMm(
             return max(sx, max(sy, sz)).coerceAtLeast(1f) / 1000f
         }
 
+    val meanExtentMeters: Float
+        get() {
+            val sx = size.getOrElse(0) { 100f }
+            val sy = size.getOrElse(1) { 100f }
+            val sz = size.getOrElse(2) { 100f }
+            return ((sx + sy + sz) / 3f).coerceAtLeast(1f) / 1000f
+        }
+
     /**
      * SolidCraft CAD coordinates are Z-up in mm; SolidCraft GLB export is Y-up in metres
      * (glTF X = CAD X, glTF Y = CAD Z, glTF Z = -CAD Y).
@@ -37,6 +45,16 @@ data class BboxMm(
         val cy = center.getOrElse(1) { 0f } / 1000f
         val cz = center.getOrElse(2) { 0f } / 1000f
         return Triple(cx, cz, -cy)
+    }
+
+    /**
+     * Distance in metres from the glTF center (Y) down to the lowest vertex (min Y = CAD min Z).
+     * Used to plant the model flush on a floor plane without clipping through it.
+     */
+    fun gltfBottomOffsetMeters(): Float {
+        val cz = center.getOrElse(2) { 0f }
+        val minZ = min.getOrElse(2) { cz - size.getOrElse(2) { 100f } * 0.5f }
+        return ((cz - minZ).coerceAtLeast(0f)) / 1000f
     }
 
     fun formatDimensions(): String {

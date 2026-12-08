@@ -31,15 +31,21 @@ sealed interface BridgeEvent {
     data class ExportError(val projectId: String, val error: String) : BridgeEvent
 }
 
+data class OfflineCacheSummary(
+    val modelCount: Int = 0,
+    val totalBytes: Long = 0L,
+)
+
 class BridgeClient(context: Context) {
     private val cacheRoot = File(context.filesDir, "model_cache").apply { mkdirs() }
     private val glbCacheDir = File(cacheRoot, "glb").apply { mkdirs() }
     private val thumbCacheDir = File(cacheRoot, "thumbs").apply { mkdirs() }
     private val indexFile = File(cacheRoot, "offline_index.json")
+    private val indexLock = Any()
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .pingInterval(15, TimeUnit.SECONDS)
         .build()
@@ -49,6 +55,12 @@ class BridgeClient(context: Context) {
 
     private val _events = MutableSharedFlow<BridgeEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<BridgeEvent> = _events.asSharedFlow()
+
+    private val _offlineCacheSummary = MutableStateFlow(computeCacheSummary())
+    val offlineCacheSummary: StateFlow<OfflineCacheSummary> = _offlineCacheSummary.asStateFlow()
+
+    private val _cachedProjectIds = MutableStateFlow(loadValidOfflineEntries().keys)
+    val cachedProjectIds: StateFlow<Set<String>> = _cachedProjectIds.asStateFlow()
 
     private var activeWebSocket: WebSocket? = null
     private var wsReconnectJob: Job? = null
@@ -69,16 +81,19 @@ class BridgeClient(context: Context) {
     }
 
     suspend fun fetchProjects(server: BridgeServer): List<SolidCraftProject> = withContext(Dispatchers.IO) {
-        val offlineIds = loadOfflineIndex().keys
+        val offlineEntries = loadValidOfflineEntries()
         val req = Request.Builder().url("${server.baseUrl}/api/projects").build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("Bridge returned HTTP ${resp.code}")
             val json = JSONObject(resp.body?.string() ?: "{}")
             val arr = json.optJSONArray("projects") ?: JSONArray()
-            buildList {
+            val remoteIds = mutableSetOf<String>()
+            val combined = buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val id = o.getString("id")
+                    remoteIds.add(id)
+                    val offlineEntry = offlineEntries[id]
                     add(
                         SolidCraftProject(
                             id = id,
@@ -88,29 +103,57 @@ class BridgeClient(context: Context) {
                             modifiedMs = o.optLong("modified_ms", 0L),
                             sizeBytes = o.optLong("size_bytes", 0L),
                             source = o.optString("source", "scan"),
-                            hasThumbnail = o.optBoolean("has_thumbnail", false),
-                            cachedBodyCount = if (o.isNull("cached_body_count")) null else o.optInt("cached_body_count"),
-                            cachedBboxMm = parseBbox(o.optJSONObject("cached_bbox_mm")),
-                            isAvailableOffline = offlineIds.contains(id),
+                            hasThumbnail = o.optBoolean("has_thumbnail", false) ||
+                                File(thumbCacheDir, "$id.png").isFile,
+                            cachedBodyCount = if (o.isNull("cached_body_count")) {
+                                offlineEntry?.meta?.bodyCount
+                            } else {
+                                o.optInt("cached_body_count")
+                            },
+                            cachedBboxMm = parseBbox(o.optJSONObject("cached_bbox_mm"))
+                                ?: offlineEntry?.meta?.bboxMm,
+                            isAvailableOffline = offlineEntry != null,
                         )
                     )
                 }
+
+                // Preserve any cached models that aren't currently present on this bridge
+                for ((id, entry) in offlineEntries) {
+                    if (id !in remoteIds) {
+                        val glb = File(glbCacheDir, entry.glbFileName)
+                        add(
+                            SolidCraftProject(
+                                id = entry.meta.id,
+                                name = entry.meta.name,
+                                displayPath = entry.meta.displayPath,
+                                folder = "Cached on device",
+                                modifiedMs = glb.lastModified(),
+                                sizeBytes = glb.length(),
+                                source = "offline",
+                                hasThumbnail = File(thumbCacheDir, "$id.png").isFile,
+                                cachedBodyCount = entry.meta.bodyCount,
+                                cachedBboxMm = entry.meta.bboxMm,
+                                isAvailableOffline = true,
+                            )
+                        )
+                    }
+                }
             }
+            combined
         }
     }
 
     fun getOfflineProjects(): List<SolidCraftProject> {
-        val index = loadOfflineIndex()
-        return index.values.mapNotNull { entry ->
+        val entries = loadValidOfflineEntries()
+        return entries.values.map { entry ->
             val glb = File(glbCacheDir, entry.glbFileName)
-            if (!glb.isFile) return@mapNotNull null
             SolidCraftProject(
                 id = entry.meta.id,
                 name = entry.meta.name,
                 displayPath = entry.meta.displayPath,
-                folder = "Cached on Aura",
+                folder = "Cached on device",
                 modifiedMs = glb.lastModified(),
-                sizeBytes = entry.meta.glbSizeBytes,
+                sizeBytes = glb.length(),
                 source = "offline",
                 hasThumbnail = File(thumbCacheDir, "${entry.meta.id}.png").isFile,
                 cachedBodyCount = entry.meta.bodyCount,
@@ -120,50 +163,70 @@ class BridgeClient(context: Context) {
         }.sortedByDescending { it.modifiedMs }
     }
 
-    suspend fun fetchThumbnailBytes(server: BridgeServer?, projectId: String): ByteArray? =
-        withContext(Dispatchers.IO) {
-            val cached = File(thumbCacheDir, "$projectId.png")
-            if (server != null) {
-                val req = Request.Builder()
-                    .url("${server.baseUrl}/api/projects/$projectId/thumbnail")
-                    .build()
-                val fetched = runCatching {
-                    http.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) resp.body?.bytes() else null
-                    }
-                }.getOrNull()
-                if (fetched != null && fetched.isNotEmpty()) {
-                    runCatching { cached.writeBytes(fetched) }
-                    return@withContext fetched
-                }
-            }
-            if (cached.isFile) cached.readBytes() else null
+    suspend fun fetchThumbnailBytes(
+        server: BridgeServer?,
+        projectId: String,
+        preferCacheOnly: Boolean = false,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val cached = File(thumbCacheDir, "$projectId.png")
+        if (preferCacheOnly || server == null) {
+            return@withContext if (cached.isFile) cached.readBytes() else null
         }
+        val req = Request.Builder()
+            .url("${server.baseUrl}/api/projects/$projectId/thumbnail")
+            .build()
+        val fetched = runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.bytes() else null
+            }
+        }.getOrNull()
+        if (fetched != null && fetched.isNotEmpty()) {
+            runCatching { cached.writeBytes(fetched) }
+            return@withContext fetched
+        }
+        if (cached.isFile) cached.readBytes() else null
+    }
 
+    /**
+     * Loads a model for 3D viewing with resilient offline fallback:
+     * - If `preferOffline` is true (or `server == null`) and the model is cached locally,
+     *   returns the cached GLB immediately with zero network wait.
+     * - Otherwise queries the bridge and caches the downloaded GLB on device; if any step
+     *   fails while off-network, transparently falls back to the cached copy.
+     */
     suspend fun loadModel(
         server: BridgeServer?,
         projectId: String,
         quality: String = "standard",
         forceRefresh: Boolean = false,
+        preferOffline: Boolean = false,
     ): LoadedModel = withContext(Dispatchers.IO) {
-        if (server != null) {
-            val metaReq = Request.Builder()
-                .url("${server.baseUrl}/api/projects/$projectId/meta?quality=$quality&force=$forceRefresh")
-                .build()
-            val meta = runCatching {
-                http.newCall(metaReq).execute().use { resp ->
-                    if (!resp.isSuccessful) error("Export failed (HTTP ${resp.code}): ${resp.body?.string().orEmpty()}")
-                    parseExportMeta(JSONObject(resp.body?.string() ?: "{}"))
-                }
-            }.getOrElse { err ->
-                // Fallback to offline cache if bridge unreachable
-                getOfflineModel(projectId)?.let { return@withContext it }
-                throw err
-            }
-            return@withContext downloadOrUseCachedGlb(server, meta)
+        if ((preferOffline || server == null) && !forceRefresh) {
+            getOfflineModel(projectId)?.let { return@withContext it }
         }
 
-        getOfflineModel(projectId) ?: error("Not connected to a bridge and model is not cached offline")
+        if (server != null) {
+            return@withContext runCatching {
+                val metaReq = Request.Builder()
+                    .url("${server.baseUrl}/api/projects/$projectId/meta?quality=$quality&force=$forceRefresh")
+                    .build()
+                val meta = http.newCall(metaReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        error("Export failed (HTTP ${resp.code}): ${resp.body?.string().orEmpty()}")
+                    }
+                    parseExportMeta(JSONObject(resp.body?.string() ?: "{}"))
+                }
+                downloadOrUseCachedGlb(server, meta)
+            }.getOrElse { err ->
+                getOfflineModel(projectId)?.let { cached ->
+                    Log.i(TAG, "Bridge unreachable (${err.message}); using cached GLB for $projectId")
+                    return@getOrElse cached
+                }
+                throw err
+            }
+        }
+
+        getOfflineModel(projectId) ?: error("Offline and this model has not been cached yet")
     }
 
     suspend fun downloadOrUseCachedGlb(server: BridgeServer, meta: ExportMeta): LoadedModel =
@@ -181,7 +244,25 @@ class BridgeClient(context: Context) {
                     resp.body!!.byteStream().use { input ->
                         tmp.outputStream().use { output -> input.copyTo(output) }
                     }
-                    tmp.renameTo(target)
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+            }
+
+            // Ensure thumbnail is also cached for offline browsing
+            val thumbFile = File(thumbCacheDir, "${meta.id}.png")
+            if (!thumbFile.isFile) {
+                runCatching {
+                    val tReq = Request.Builder()
+                        .url("${server.baseUrl}/api/projects/${meta.id}/thumbnail")
+                        .build()
+                    http.newCall(tReq).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            resp.body?.bytes()?.takeIf { it.isNotEmpty() }?.let { thumbFile.writeBytes(it) }
+                        }
+                    }
                 }
             }
 
@@ -197,10 +278,35 @@ class BridgeClient(context: Context) {
         }
 
     fun getOfflineModel(projectId: String): LoadedModel? {
-        val entry = loadOfflineIndex()[projectId] ?: return null
+        val entry = loadValidOfflineEntries()[projectId] ?: return null
         val file = File(glbCacheDir, entry.glbFileName)
-        if (!file.isFile) return null
+        if (!file.isFile || file.length() == 0L) return null
         return LoadedModel(meta = entry.meta, localGlbFile = file, fromOfflineCache = true)
+    }
+
+    fun removeOfflineModel(projectId: String) {
+        synchronized(indexLock) {
+            val map = loadOfflineIndexLocked()
+            val removed = map.remove(projectId)
+            if (removed != null) {
+                File(glbCacheDir, removed.glbFileName).delete()
+            }
+            glbCacheDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("${projectId}_")) f.delete()
+            }
+            File(thumbCacheDir, "$projectId.png").delete()
+            writeOfflineIndexLocked(map)
+        }
+        publishCacheMetrics()
+    }
+
+    fun clearOfflineCache() {
+        synchronized(indexLock) {
+            glbCacheDir.listFiles()?.forEach { it.delete() }
+            thumbCacheDir.listFiles()?.forEach { it.delete() }
+            indexFile.delete()
+        }
+        publishCacheMetrics()
     }
 
     fun connectLiveUpdates(scope: CoroutineScope, server: BridgeServer?) {
@@ -245,12 +351,11 @@ class BridgeClient(context: Context) {
                     },
                 )
                 activeWebSocket = ws
-                // Wait until disconnected, then back off and retry
                 while (isActive && !closedSignal.value && currentWsServer == server) {
                     delay(500)
                 }
                 if (isActive && currentWsServer == server) {
-                    delay(2500)
+                    delay(3000)
                 }
             }
         }
@@ -295,7 +400,30 @@ class BridgeClient(context: Context) {
 
     private data class OfflineIndexEntry(val meta: ExportMeta, val glbFileName: String)
 
-    private fun loadOfflineIndex(): MutableMap<String, OfflineIndexEntry> {
+    private fun loadValidOfflineEntries(): Map<String, OfflineIndexEntry> = synchronized(indexLock) {
+        loadOfflineIndexLocked().filterValues { entry ->
+            val f = File(glbCacheDir, entry.glbFileName)
+            f.isFile && f.length() > 0L
+        }
+    }
+
+    private fun computeCacheSummary(): OfflineCacheSummary {
+        val valid = loadValidOfflineEntries()
+        var bytes = 0L
+        for (entry in valid.values) {
+            bytes += File(glbCacheDir, entry.glbFileName).length()
+            val thumb = File(thumbCacheDir, "${entry.meta.id}.png")
+            if (thumb.isFile) bytes += thumb.length()
+        }
+        return OfflineCacheSummary(modelCount = valid.size, totalBytes = bytes)
+    }
+
+    private fun publishCacheMetrics() {
+        _cachedProjectIds.value = loadValidOfflineEntries().keys
+        _offlineCacheSummary.value = computeCacheSummary()
+    }
+
+    private fun loadOfflineIndexLocked(): MutableMap<String, OfflineIndexEntry> {
         if (!indexFile.isFile) return mutableMapOf()
         return runCatching {
             val root = JSONObject(indexFile.readText())
@@ -313,8 +441,15 @@ class BridgeClient(context: Context) {
     }
 
     private fun saveOfflineEntry(entry: OfflineIndexEntry) {
-        val map = loadOfflineIndex()
-        map[entry.meta.id] = entry
+        synchronized(indexLock) {
+            val map = loadOfflineIndexLocked()
+            map[entry.meta.id] = entry
+            writeOfflineIndexLocked(map)
+        }
+        publishCacheMetrics()
+    }
+
+    private fun writeOfflineIndexLocked(map: Map<String, OfflineIndexEntry>) {
         val root = JSONObject()
         for ((id, item) in map) {
             root.put(
@@ -324,7 +459,14 @@ class BridgeClient(context: Context) {
                     .put("meta", serializeExportMeta(item.meta))
             )
         }
-        runCatching { indexFile.writeText(root.toString()) }
+        runCatching {
+            val tmp = File(cacheRoot, ".tmp_offline_index.json")
+            tmp.writeText(root.toString())
+            if (!tmp.renameTo(indexFile)) {
+                tmp.copyTo(indexFile, overwrite = true)
+                tmp.delete()
+            }
+        }
     }
 
     private fun parseBbox(obj: JSONObject?): BboxMm? {

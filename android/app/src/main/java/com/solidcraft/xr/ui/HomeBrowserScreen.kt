@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ViewInAr
@@ -37,6 +38,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -64,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import com.solidcraft.xr.data.BridgeClient
 import com.solidcraft.xr.data.BridgeServer
 import com.solidcraft.xr.data.ConnectionState
+import com.solidcraft.xr.data.OfflineCacheSummary
 import com.solidcraft.xr.data.SolidCraftProject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -76,20 +79,36 @@ fun HomeBrowserScreen(
     savedServers: List<BridgeServer>,
     connectionState: ConnectionState,
     projects: List<SolidCraftProject>,
+    cachedIds: Set<String>,
+    cacheSummary: OfflineCacheSummary,
     isLoading: Boolean,
-    errorMessage: String?,
+    statusMessage: String?,
     bridgeClient: BridgeClient,
     onSelectServer: (BridgeServer) -> Unit,
     onConnectManual: (host: String, port: Int) -> Unit,
     onRefresh: () -> Unit,
     onOpenProject: (SolidCraftProject) -> Unit,
+    onClearCache: () -> Unit,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("all") } // "all", "recent", "offline"
     var showServerDialog by remember { mutableStateOf(false) }
 
-    val filtered = remember(projects, searchQuery, filterMode) {
-        projects.filter { p ->
+    val isOffline = connectionState != ConnectionState.CONNECTED
+
+    val projectsWithCacheState = remember(projects, cachedIds) {
+        projects.map { p ->
+            val cached = p.isAvailableOffline || p.id in cachedIds
+            if (cached == p.isAvailableOffline) p else p.copy(isAvailableOffline = cached)
+        }
+    }
+
+    val cachedCount = remember(projectsWithCacheState) {
+        projectsWithCacheState.count { it.isAvailableOffline }
+    }
+
+    val filtered = remember(projectsWithCacheState, searchQuery, filterMode) {
+        projectsWithCacheState.filter { p ->
             val matchesFilter = when (filterMode) {
                 "recent" -> p.source == "recent"
                 "offline" -> p.isAvailableOffline
@@ -122,18 +141,11 @@ fun HomeBrowserScreen(
                         modifier = Modifier.size(32.dp),
                     )
                     Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = "SolidCraft XR",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "Select a design to inspect in 3D Full Space",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        text = "SolidCraft XR",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
 
                 Row(
@@ -144,6 +156,7 @@ fun HomeBrowserScreen(
                         server = activeServer,
                         connectionState = connectionState,
                         discoveredCount = discoveredServers.size,
+                        cachedCount = cacheSummary.modelCount,
                         onClick = { showServerDialog = true },
                     )
                     IconButton(onClick = onRefresh) {
@@ -172,7 +185,7 @@ fun HomeBrowserScreen(
                 FilterChip(
                     selected = filterMode == "all",
                     onClick = { filterMode = "all" },
-                    label = { Text("All (${projects.size})") },
+                    label = { Text("All (${projectsWithCacheState.size})") },
                 )
                 FilterChip(
                     selected = filterMode == "recent",
@@ -182,23 +195,53 @@ fun HomeBrowserScreen(
                 FilterChip(
                     selected = filterMode == "offline",
                     onClick = { filterMode = "offline" },
-                    label = { Text("Cached") },
+                    label = { Text("Cached ($cachedCount)") },
                 )
             }
 
-            if (errorMessage != null) {
+            if (statusMessage != null) {
                 Spacer(Modifier.height(10.dp))
+                val bannerColor = if (isOffline && cacheSummary.modelCount > 0) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                }
+                val contentColor = if (isOffline && cacheSummary.modelCount > 0) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Surface(
-                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(10.dp),
+                    color = bannerColor,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = errorMessage,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodyMedium,
+                    Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudOff,
+                                contentDescription = null,
+                                tint = contentColor,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = statusMessage,
+                                color = contentColor,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        TextButton(onClick = onRefresh) {
+                            Text("Retry")
+                        }
+                    }
                 }
             }
 
@@ -207,7 +250,7 @@ fun HomeBrowserScreen(
             // Project grid
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when {
-                    isLoading && projects.isEmpty() -> {
+                    isLoading && projectsWithCacheState.isEmpty() -> {
                         Column(
                             modifier = Modifier.align(Alignment.Center),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -230,22 +273,17 @@ fun HomeBrowserScreen(
                             )
                             Spacer(Modifier.height(10.dp))
                             Text(
-                                text = if (activeServer == null) {
-                                    "Searching Wi-Fi for SolidCraft XR Bridge..."
-                                } else {
-                                    "No matching .sc designs found"
+                                text = when {
+                                    filterMode == "offline" -> "No cached models"
+                                    activeServer == null -> "No bridge connected"
+                                    isOffline -> "Offline"
+                                    else -> "No matching designs"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = "Run bridge/run.sh on your Mac or enter its IP manually.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                             Spacer(Modifier.height(14.dp))
                             Button(onClick = { showServerDialog = true }) {
-                                Text("Choose Bridge Server")
+                                Text("Bridge & Cache")
                             }
                         }
                     }
@@ -261,6 +299,7 @@ fun HomeBrowserScreen(
                                 ProjectCard(
                                     project = project,
                                     activeServer = activeServer,
+                                    preferCacheOnly = isOffline,
                                     bridgeClient = bridgeClient,
                                     onClick = { onOpenProject(project) },
                                 )
@@ -277,6 +316,7 @@ fun HomeBrowserScreen(
             activeServer = activeServer,
             discoveredServers = discoveredServers,
             savedServers = savedServers,
+            cacheSummary = cacheSummary,
             onDismiss = { showServerDialog = false },
             onSelectServer = {
                 onSelectServer(it)
@@ -285,6 +325,9 @@ fun HomeBrowserScreen(
             onConnectManual = { host, port ->
                 onConnectManual(host, port)
                 showServerDialog = false
+            },
+            onClearCache = {
+                onClearCache()
             },
         )
     }
@@ -295,6 +338,7 @@ private fun ServerStatusPill(
     server: BridgeServer?,
     connectionState: ConnectionState,
     discoveredCount: Int,
+    cachedCount: Int,
     onClick: () -> Unit,
 ) {
     val dotColor = when (connectionState) {
@@ -305,6 +349,7 @@ private fun ServerStatusPill(
     val label = when {
         server != null && connectionState == ConnectionState.CONNECTED -> "${server.name} • Live"
         server != null && connectionState == ConnectionState.CONNECTING -> "${server.name} • Connecting"
+        cachedCount > 0 -> "Offline • $cachedCount cached"
         server != null -> "${server.name} • Offline"
         discoveredCount > 0 -> "$discoveredCount Mac(s) found"
         else -> "Connect Bridge"
@@ -338,14 +383,19 @@ private fun ServerStatusPill(
 private fun ProjectCard(
     project: SolidCraftProject,
     activeServer: BridgeServer?,
+    preferCacheOnly: Boolean,
     bridgeClient: BridgeClient,
     onClick: () -> Unit,
 ) {
-    var thumb by remember(project.id, activeServer?.key) { mutableStateOf<ImageBitmap?>(null) }
+    var thumb by remember(project.id, activeServer?.key, preferCacheOnly) { mutableStateOf<ImageBitmap?>(null) }
 
-    LaunchedEffect(project.id, activeServer?.key) {
+    LaunchedEffect(project.id, activeServer?.key, preferCacheOnly) {
         if (project.hasThumbnail || project.isAvailableOffline) {
-            val bytes = bridgeClient.fetchThumbnailBytes(activeServer, project.id)
+            val bytes = bridgeClient.fetchThumbnailBytes(
+                server = activeServer,
+                projectId = project.id,
+                preferCacheOnly = preferCacheOnly,
+            )
             if (bytes != null) {
                 val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 if (bmp != null) {
@@ -459,16 +509,18 @@ private fun ServerPickerDialog(
     activeServer: BridgeServer?,
     discoveredServers: List<BridgeServer>,
     savedServers: List<BridgeServer>,
+    cacheSummary: OfflineCacheSummary,
     onDismiss: () -> Unit,
     onSelectServer: (BridgeServer) -> Unit,
     onConnectManual: (String, Int) -> Unit,
+    onClearCache: () -> Unit,
 ) {
     var manualHost by remember { mutableStateOf(activeServer?.host ?: "") }
     var manualPort by remember { mutableStateOf((activeServer?.port ?: 8765).toString()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("SolidCraft XR Bridge Server") },
+        title = { Text("SolidCraft XR Bridge & Cache") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (discoveredServers.isNotEmpty()) {
@@ -538,6 +590,38 @@ private fun ServerPickerDialog(
                         modifier = Modifier.weight(1f),
                     )
                 }
+
+                HorizontalDivider()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Offline Model Cache",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = if (cacheSummary.modelCount == 0) {
+                                "No models cached yet"
+                            } else {
+                                "${cacheSummary.modelCount} model(s) • ${formatBytes(cacheSummary.totalBytes)}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (cacheSummary.modelCount > 0) {
+                        TextButton(onClick = onClearCache) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Clear")
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -552,7 +636,7 @@ private fun ServerPickerDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text("Close") }
         },
     )
 }

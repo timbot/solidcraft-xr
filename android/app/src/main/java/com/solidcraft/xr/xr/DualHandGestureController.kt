@@ -4,9 +4,7 @@ import android.util.Log
 import androidx.xr.arcore.Hand
 import androidx.xr.arcore.HandJointType
 import androidx.xr.arcore.TrackingState
-import androidx.xr.runtime.HandTrackingMode
 import androidx.xr.runtime.Session
-import androidx.xr.runtime.SessionConfigureSuccess
 import androidx.xr.runtime.math.Quaternion
 import androidx.xr.runtime.math.Vector3
 import androidx.xr.scenecore.scene
@@ -80,24 +78,14 @@ class DualHandGestureController(
         prevTwoDist = null
     }
 
-    fun start(scope: CoroutineScope, session: Session) {
+    fun start(scope: CoroutineScope, session: Session, handTrackingEnabled: Boolean) {
         stop()
-
-        // Attempt to configure hand tracking on the active session
-        val configured = runCatching {
-            val newConfig = session.config.copy(handTracking = HandTrackingMode.BOTH)
-            val result = session.configure(newConfig)
-            result is SessionConfigureSuccess
-        }.getOrElse { err ->
-            Log.w(TAG, "Could not enable HandTrackingMode.BOTH: ${err.message}")
-            false
-        }
 
         val leftHand = runCatching { Hand.left(session) }.getOrNull()
         val rightHand = runCatching { Hand.right(session) }.getOrNull()
 
-        if (!configured || (leftHand == null && rightHand == null)) {
-            Log.w(TAG, "Hand tracking unavailable (configured=$configured, left=$leftHand, right=$rightHand)")
+        if (!handTrackingEnabled || (leftHand == null && rightHand == null)) {
+            Log.w(TAG, "Hand tracking unavailable (enabled=$handTrackingEnabled, left=$leftHand, right=$rightHand)")
             _status.value = HandGestureStatus(trackingConfigured = false, activeMode = "Unavailable")
             return
         }
@@ -139,6 +127,11 @@ class DualHandGestureController(
 
         val modeLabel: String
         when {
+            "user_lock" in suppressReasons -> {
+                modeLabel = "Locked"
+                resetAnchors()
+            }
+
             isCurrentlySuppressed() -> {
                 modeLabel = "HUD Active"
                 resetAnchors()
@@ -253,7 +246,7 @@ class DualHandGestureController(
         return runCatching {
             session.scene.perceptionSpace.transformPositionTo(
                 midPerception,
-                session.scene.activitySpace,
+                viewerController.activeReferenceSpace(session),
             )
         }.getOrDefault(midPerception)
     }

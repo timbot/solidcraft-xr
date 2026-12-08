@@ -31,13 +31,17 @@ import androidx.xr.compose.subspace.layout.height
 import androidx.xr.compose.subspace.layout.movable
 import androidx.xr.compose.subspace.layout.offset
 import androidx.xr.compose.subspace.layout.width
+import androidx.xr.runtime.HandTrackingMode
+import androidx.xr.runtime.PlaneTrackingMode
 import androidx.xr.runtime.Session
+import androidx.xr.runtime.SessionConfigureSuccess
 import androidx.xr.runtime.math.Vector3
 import androidx.xr.scenecore.scene
 import com.solidcraft.xr.data.BridgeClient
 import com.solidcraft.xr.data.BridgeDiscovery
 import com.solidcraft.xr.data.BridgeEvent
 import com.solidcraft.xr.data.BridgeServer
+import com.solidcraft.xr.data.ConnectionState
 import com.solidcraft.xr.data.ExportMeta
 import com.solidcraft.xr.data.LoadedModel
 import com.solidcraft.xr.data.ServerPrefs
@@ -46,6 +50,7 @@ import com.solidcraft.xr.ui.HomeBrowserScreen
 import com.solidcraft.xr.ui.SolidCraftXrTheme
 import com.solidcraft.xr.ui.ViewerHud
 import com.solidcraft.xr.xr.DualHandGestureController
+import com.solidcraft.xr.xr.FloorPlantStatus
 import com.solidcraft.xr.xr.FlyInputController
 import com.solidcraft.xr.xr.ModelViewerController
 import kotlinx.coroutines.CancellationException
@@ -63,6 +68,8 @@ class MainActivity : ComponentActivity() {
 
     private var isViewerMode by mutableStateOf(false)
     private var hasHandPermission by mutableStateOf(false)
+    private var hasScenePermission by mutableStateOf(false)
+    private var pendingPlantAfterPermission by mutableStateOf(false)
     private var requestReturnHomeCallback: (() -> Unit)? = null
     private var modelLoadJob: Job? = null
 
@@ -70,6 +77,15 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasHandPermission = granted
+    }
+
+    private val scenePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasScenePermission = granted
+        if (!granted) {
+            pendingPlantAfterPermission = false
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,7 +108,8 @@ class MainActivity : ComponentActivity() {
             onReturnHome = { requestReturnHomeCallback?.invoke() },
         )
 
-        hasHandPermission = checkHandPermission()
+        hasHandPermission = hasPermission(PERMISSION_HAND_TRACKING)
+        hasScenePermission = hasPermission(PERMISSION_SCENE_UNDERSTANDING)
         bridgeDiscovery.start()
 
         setContent {
@@ -102,15 +119,67 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun checkHandPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, PERMISSION_HAND_TRACKING) == PackageManager.PERMISSION_GRANTED
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
     private fun requestHandTrackingPermission() {
-        if (!checkHandPermission()) {
+        if (!hasPermission(PERMISSION_HAND_TRACKING)) {
             handPermissionLauncher.launch(PERMISSION_HAND_TRACKING)
         } else {
             hasHandPermission = true
         }
+    }
+
+    private fun requestSceneUnderstandingPermission() {
+        if (!hasPermission(PERMISSION_SCENE_UNDERSTANDING)) {
+            scenePermissionLauncher.launch(PERMISSION_SCENE_UNDERSTANDING)
+        } else {
+            hasScenePermission = true
+        }
+    }
+
+    /**
+     * Configures both Hand Tracking and Plane Tracking together on the XR Session so enabling
+     * one never resets the other. Gracefully degrades if plane tracking isn't supported.
+     */
+    private fun configureXrSession(
+        session: Session,
+        wantHands: Boolean,
+        wantPlanes: Boolean,
+    ): Pair<Boolean, Boolean> {
+        val desiredHands = if (wantHands) HandTrackingMode.BOTH else HandTrackingMode.DISABLED
+        val desiredPlanes = if (wantPlanes) PlaneTrackingMode.HORIZONTAL_AND_VERTICAL else PlaneTrackingMode.DISABLED
+
+        val combinedOk = runCatching {
+            val res = session.configure(
+                session.config.copy(
+                    handTracking = desiredHands,
+                    planeTracking = desiredPlanes,
+                )
+            )
+            res is SessionConfigureSuccess
+        }.getOrDefault(false)
+
+        if (combinedOk) {
+            return wantHands to wantPlanes
+        }
+
+        // If combined config failed (e.g., device does not support horizontal plane tracking),
+        // fall back to enabling hand tracking alone so gestures keep working.
+        if (wantHands && wantPlanes) {
+            val handsOnlyOk = runCatching {
+                val res = session.configure(
+                    session.config.copy(
+                        handTracking = HandTrackingMode.BOTH,
+                        planeTracking = PlaneTrackingMode.DISABLED,
+                    )
+                )
+                res is SessionConfigureSuccess
+            }.getOrDefault(false)
+            return handsOnlyOk to false
+        }
+
+        return false to false
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
@@ -152,6 +221,8 @@ class MainActivity : ComponentActivity() {
 
         val discoveredServers by bridgeDiscovery.discoveredServers.collectAsState()
         val connectionState by bridgeClient.connectionState.collectAsState()
+        val cachedIds by bridgeClient.cachedProjectIds.collectAsState()
+        val cacheSummary by bridgeClient.offlineCacheSummary.collectAsState()
         val transformState by modelViewer.transformState.collectAsState()
         val handStatus by handController.status.collectAsState()
 
@@ -159,7 +230,7 @@ class MainActivity : ComponentActivity() {
         var activeServer by remember { mutableStateOf(serverPrefs.getLastServer()) }
         var projects by remember { mutableStateOf(bridgeClient.getOfflineProjects()) }
         var isLoadingProjects by remember { mutableStateOf(false) }
-        var browserError by remember { mutableStateOf<String?>(null) }
+        var browserStatus by remember { mutableStateOf<String?>(null) }
 
         var selectedProject by remember { mutableStateOf<SolidCraftProject?>(null) }
         var activeMeta by remember { mutableStateOf<ExportMeta?>(null) }
@@ -167,23 +238,30 @@ class MainActivity : ComponentActivity() {
         var pendingPreservePose by remember { mutableStateOf(false) }
         var isLoadingModel by remember { mutableStateOf(false) }
         var viewerBanner by remember { mutableStateOf<String?>(null) }
+        var planeTrackingActive by remember { mutableStateOf(false) }
 
         fun refreshProjects(server: BridgeServer? = activeServer) {
             scope.launch {
+                val offlineList = bridgeClient.getOfflineProjects()
                 if (server == null) {
-                    projects = bridgeClient.getOfflineProjects()
+                    projects = offlineList
+                    browserStatus = if (offlineList.isNotEmpty()) "Offline • ${offlineList.size} cached" else null
                     return@launch
                 }
                 isLoadingProjects = true
-                browserError = null
                 runCatching { bridgeClient.fetchProjects(server) }
                     .onSuccess { list ->
                         projects = list
+                        browserStatus = null
                     }
                     .onFailure { err ->
                         Log.w(TAG, "Failed fetching projects from ${server.baseUrl}: ${err.message}")
-                        browserError = "Could not reach ${server.host}:${server.port} — showing cached models"
-                        projects = bridgeClient.getOfflineProjects()
+                        projects = offlineList
+                        browserStatus = if (offlineList.isNotEmpty()) {
+                            "Offline • ${offlineList.size} cached"
+                        } else {
+                            "Bridge unreachable"
+                        }
                     }
                 isLoadingProjects = false
             }
@@ -200,23 +278,38 @@ class MainActivity : ComponentActivity() {
         fun exitViewerToHome() {
             modelLoadJob?.cancel()
             modelLoadJob = null
+            pendingPlantAfterPermission = false
             isViewerMode = false
             selectedProject = null
             activeMeta = null
             pendingLoadedModel = null
             viewerBanner = null
+            flyController.isLocked = false
             flyController.stop()
+            handController.setSuppressed("user_lock", false)
             handController.stop()
             modelViewer.clear()
             bridgeClient.subscribeToProject(null)
             runCatching { session?.scene?.requestHomeSpace() }
+            // Refresh offline badge state when returning to Home Space
+            if (connectionState != ConnectionState.CONNECTED) {
+                projects = bridgeClient.getOfflineProjects()
+            }
+        }
+
+        fun toggleLockPosition() {
+            val locked = modelViewer.toggleLocked()
+            handController.setSuppressed("user_lock", locked)
+            flyController.isLocked = locked
         }
 
         fun openProjectInViewer(project: SolidCraftProject, forceRefresh: Boolean = false) {
             selectedProject = project
             isViewerMode = true
             isLoadingModel = true
-            viewerBanner = "Exporting GLB..."
+            val preferOffline = !forceRefresh &&
+                (connectionState != ConnectionState.CONNECTED || project.source == "offline")
+            viewerBanner = if (preferOffline) "Loading cached model..." else "Exporting GLB..."
             bridgeClient.subscribeToProject(project.id)
 
             // Transition to Full Space for 3D SceneCore viewing
@@ -232,6 +325,7 @@ class MainActivity : ComponentActivity() {
                         server = activeServer,
                         projectId = project.id,
                         forceRefresh = forceRefresh,
+                        preferOffline = preferOffline,
                     )
                 }.onSuccess { loaded ->
                     if (!isViewerMode || selectedProject?.id != project.id) return@onSuccess
@@ -239,12 +333,45 @@ class MainActivity : ComponentActivity() {
                     pendingPreservePose = forceRefresh
                     pendingLoadedModel = loaded
                     isLoadingModel = false
-                    viewerBanner = if (loaded.fromOfflineCache) "Loaded from Aura cache" else null
+                    viewerBanner = if (loaded.fromOfflineCache) "Offline Cache" else null
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                     Log.e(TAG, "Failed loading project ${project.name}", err)
                     isLoadingModel = false
                     viewerBanner = "Load error: ${err.message}"
+                }
+            }
+        }
+
+        fun toggleFloorPlant() {
+            val activeSession = session ?: return
+            when (transformState.floorStatus) {
+                FloorPlantStatus.PLANTED -> {
+                    modelViewer.unplantFromFloor()
+                    viewerBanner = null
+                }
+                FloorPlantStatus.SCANNING -> {
+                    modelViewer.cancelFloorScan()
+                    viewerBanner = null
+                }
+                FloorPlantStatus.FLOATING, FloorPlantStatus.UNAVAILABLE -> {
+                    if (!hasScenePermission) {
+                        pendingPlantAfterPermission = true
+                        requestSceneUnderstandingPermission()
+                        return
+                    }
+                    val (_, planesOk) = configureXrSession(
+                        session = activeSession,
+                        wantHands = hasHandPermission,
+                        wantPlanes = true,
+                    )
+                    planeTrackingActive = planesOk
+                    modelViewer.plantOnFloor(
+                        scope = lifecycleScope,
+                        session = activeSession,
+                        planeTrackingEnabled = planesOk,
+                        onStatusMessage = { msg -> viewerBanner = msg },
+                    )
                 }
             }
         }
@@ -258,8 +385,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(discoveredServers) {
             if (activeServer == null && discoveredServers.isNotEmpty()) {
                 selectServer(discoveredServers.first())
-            } else if (activeServer != null && connectionState == com.solidcraft.xr.data.ConnectionState.DISCONNECTED) {
-                // Only update IP if currently disconnected (prevents bouncing on multi-homed Macs)
+            } else if (activeServer != null && connectionState == ConnectionState.DISCONNECTED) {
                 val match = discoveredServers.firstOrNull { it.name == activeServer?.name }
                 if (match != null && match.host != activeServer?.host) {
                     selectServer(match)
@@ -267,11 +393,21 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Initial connection to last remembered server
+        // Initial connection to last remembered server (or offline cache if none)
         LaunchedEffect(Unit) {
-            activeServer?.let { srv ->
+            val srv = activeServer
+            if (srv != null) {
                 bridgeClient.connectLiveUpdates(lifecycleScope, srv)
                 refreshProjects(srv)
+            } else {
+                refreshProjects(null)
+            }
+        }
+
+        // Auto-refresh full project list whenever bridge reconnects after being offline
+        LaunchedEffect(connectionState) {
+            if (connectionState == ConnectionState.CONNECTED && !isViewerMode) {
+                refreshProjects()
             }
         }
 
@@ -320,7 +456,6 @@ class MainActivity : ComponentActivity() {
         }
 
         // Load or hot-swap the GltfModelEntity once Full Space spatial content is active.
-        // Launched on lifecycleScope so clearing pendingLoadedModel does NOT cancel the load!
         val isSpatial3dReady = spatialCapabilities.isContent3dEnabled || spatialCapabilities.isSpatialUiEnabled
         LaunchedEffect(pendingLoadedModel, session, isViewerMode, isSpatial3dReady) {
             val loaded = pendingLoadedModel ?: return@LaunchedEffect
@@ -335,8 +470,11 @@ class MainActivity : ComponentActivity() {
                     isLoadingModel = true
                     modelViewer.loadOrSwapModel(activeSession, loaded, preservePose = preserve)
                     isLoadingModel = false
-                    if (viewerBanner?.startsWith("3D load error") == true) {
-                        viewerBanner = null
+                    if (viewerBanner?.startsWith("3D load error") == true ||
+                        viewerBanner == "Loading cached model..." ||
+                        viewerBanner == "Exporting GLB..."
+                    ) {
+                        viewerBanner = if (loaded.fromOfflineCache) "Offline Cache" else null
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -348,13 +486,32 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Start/stop dual-hand gestures & gamepad fly controls while in Full Space viewer mode
-        LaunchedEffect(isViewerMode, session, isSpatial3dReady, hasHandPermission) {
+        // Configure XR session tracking (hands + planes) & start gesture/fly controllers in Full Space
+        LaunchedEffect(isViewerMode, session, isSpatial3dReady, hasHandPermission, hasScenePermission) {
             val activeSession = session
             if (isViewerMode && activeSession != null && isSpatial3dReady) {
+                val (handsOk, planesOk) = configureXrSession(
+                    session = activeSession,
+                    wantHands = hasHandPermission,
+                    wantPlanes = hasScenePermission,
+                )
+                planeTrackingActive = planesOk
                 flyController.start(lifecycleScope)
-                if (hasHandPermission) {
-                    handController.start(lifecycleScope, activeSession)
+                if (handsOk) {
+                    handController.start(lifecycleScope, activeSession, handTrackingEnabled = true)
+                } else {
+                    handController.stop()
+                }
+
+                // If user just granted spatial permission after tapping "Floor", plant immediately!
+                if (pendingPlantAfterPermission && hasScenePermission) {
+                    pendingPlantAfterPermission = false
+                    modelViewer.plantOnFloor(
+                        scope = lifecycleScope,
+                        session = activeSession,
+                        planeTrackingEnabled = planesOk,
+                        onStatusMessage = { msg -> viewerBanner = msg },
+                    )
                 }
             } else {
                 flyController.stop()
@@ -367,9 +524,9 @@ class MainActivity : ComponentActivity() {
             Subspace {
                 SpatialPanel(
                     modifier = SubspaceModifier
-                        .width(860.dp)
-                        .height(170.dp)
-                        .offset(x = 0.dp, y = (-340).dp, z = 120.dp)
+                        .width(1020.dp)
+                        .height(132.dp)
+                        .offset(x = 0.dp, y = (-440).dp, z = 480.dp)
                         .movable(
                             enabled = true,
                             movePolicy = MovePolicy.system(
@@ -400,6 +557,8 @@ class MainActivity : ComponentActivity() {
                         onScaleStep = { factor -> modelViewer.scaleBy(factor) },
                         onRotateYaw = { deg -> modelViewer.orbitYawPitch(deg, 0f) },
                         onNudgeDepth = { dz -> modelViewer.translateBy(Vector3(0f, 0f, dz)) },
+                        onToggleFloorPlant = { toggleFloorPlant() },
+                        onToggleLock = { toggleLockPosition() },
                         onResetPose = { modelViewer.resetPose() },
                         onForceReload = {
                             selectedProject?.let { openProjectInViewer(it, forceRefresh = true) }
@@ -412,11 +571,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } else if (isViewerMode) {
-            // Brief fallback panel while transitioning into Full Space (or on non-XR devices)
             ViewerHud(
                 meta = activeMeta,
                 isLoadingModel = isLoadingModel,
-                statusBanner = viewerBanner ?: "Entering Full Space...",
+                statusBanner = viewerBanner ?: "Opening...",
                 connectionState = connectionState,
                 transformState = transformState,
                 handStatus = handStatus,
@@ -427,6 +585,8 @@ class MainActivity : ComponentActivity() {
                 onScaleStep = { factor -> modelViewer.scaleBy(factor) },
                 onRotateYaw = { deg -> modelViewer.orbitYawPitch(deg, 0f) },
                 onNudgeDepth = { dz -> modelViewer.translateBy(Vector3(0f, 0f, dz)) },
+                onToggleFloorPlant = { toggleFloorPlant() },
+                onToggleLock = { toggleLockPosition() },
                 onResetPose = { modelViewer.resetPose() },
                 onForceReload = {
                     selectedProject?.let { openProjectInViewer(it, forceRefresh = true) }
@@ -440,8 +600,10 @@ class MainActivity : ComponentActivity() {
                 savedServers = savedServers,
                 connectionState = connectionState,
                 projects = projects,
+                cachedIds = cachedIds,
+                cacheSummary = cacheSummary,
                 isLoading = isLoadingProjects,
-                errorMessage = browserError,
+                statusMessage = browserStatus,
                 bridgeClient = bridgeClient,
                 onSelectServer = { selectServer(it) },
                 onConnectManual = { host, port ->
@@ -453,6 +615,10 @@ class MainActivity : ComponentActivity() {
                 },
                 onRefresh = { refreshProjects() },
                 onOpenProject = { openProjectInViewer(it) },
+                onClearCache = {
+                    bridgeClient.clearOfflineCache()
+                    refreshProjects()
+                },
             )
         }
     }
@@ -460,5 +626,6 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val TAG = "SolidCraftXR"
         private const val PERMISSION_HAND_TRACKING = "android.permission.HAND_TRACKING"
+        private const val PERMISSION_SCENE_UNDERSTANDING = "android.permission.SCENE_UNDERSTANDING_COARSE"
     }
 }

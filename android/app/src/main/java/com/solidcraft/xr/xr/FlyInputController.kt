@@ -36,6 +36,7 @@ class FlyInputController(
 
     private var tickJob: Job? = null
     private val heldKeys = mutableSetOf<Int>()
+    var isLocked: Boolean = false
 
     fun start(scope: CoroutineScope) {
         stop()
@@ -120,6 +121,7 @@ class FlyInputController(
     }
 
     private fun stepFrame(dt: Float) {
+        if (isLocked) return
         var kx = 0f
         var ky = 0f
         var kz = 0f

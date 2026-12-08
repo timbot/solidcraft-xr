@@ -8,10 +8,12 @@ A native **Android XR** (**Jetpack Compose for XR + Jetpack SceneCore**) 3D CAD 
 * **Full Space 3D SceneCore Viewer:** Tapping a model transitions into Full Space (`requestFullSpace()`), spawns the exported `.glb` centered on its geometric pivot (`GltfModel` / `GltfModelEntity`), and floats a movable `SpatialPanel` HUD.
 * **Walk-Around & Multimodal Controls:**
   * **6DoF Room-Scale Walk-Around:** Inspect assemblies at **True 1:1 Scale** or **Fit-to-View (~45 cm)**.
+  * **Floor-Surface Planting:** Tap **Floor** on the viewer HUD to detect a real-world floor plane via ARCore for Jetpack XR (`Plane.subscribe` + `AnchorSpace`) and plant the model upright and flush on the floor. Scaling keeps the base locked flush to the floor; 1-hand pinch slides across the floor and 2-hand pinch spins & scales. Tap **Unplant** anytime to detach back to free-floating 3D.
   * **Dual-Hand Gestures** (`androidx.xr.arcore.Hand`): Single-hand thumb+index pinch to grab/move; two-hand pinch to simultaneously **scale, 3D twist-rotate, and pan**. Gestures pause automatically while dragging or tapping the floating HUD.
   * **Bluetooth Gamepad & Keyboard Fly Controls:** Left stick / `WASD` to fly, right stick / D-pad to orbit, triggers / `Q`/`E` for altitude, bumpers / `+`/`-` to scale, `Y`/`R` to reset pose, `X`/`1` to toggle 1:1 scale, `B`/`Esc` to return to Home Space.
-* **Wireless-First + Live Hot-Reload:**
-  * Zero-config Wi-Fi discovery via macOS Bonjour (`_solidcraft-xr._tcp.`) ↔ Android `NsdManager`, plus remembered/manual host entry and on-device offline caching.
+* **Wireless-First, Offline Cache & Live Hot-Reload:**
+  * Zero-config Wi-Fi discovery via macOS Bonjour (`_solidcraft-xr._tcp.`) ↔ Android `NsdManager`, plus remembered/manual host entry.
+  * **On-Device Offline Cache:** Any model you open is automatically stored locally on the headset (GLB, thumbnail, and bounding-box metadata). When off-network or away from the bridge, cached models load instantly from device storage—no bridge connection required—and cache size/cleanup is available from the Bridge & Cache dialog.
   * Watching your `.sc` files on macOS triggers headless `.glb` re-export via `solidcraft-cli` and hot-swaps the 3D mesh in place over WebSocket without disturbing your current position, rotation, or scale.
 
 ---
